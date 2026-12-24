@@ -268,36 +268,46 @@ class Song:
             return cls(data, requester)
 
         # For text searches, play the lyrics video (clean audio, no intros) but show the
-        # title and thumbnail of the official video. Only the lyrics video needs a
-        # stream, so the official one is just a cheap search without extraction.
-        lyrics_data, official = await asyncio.gather(
-            _extract_single(f"ytsearch1:{query} lyrics"),
+        # title and thumbnail of the official video. Both are cheap searches; only the
+        # video that gets played is fully extracted.
+        results = await asyncio.gather(
+            _extract_flat(f"ytsearch3:{query} lyrics"),
             _extract_flat(f"ytsearch1:{query} official"),
             return_exceptions=True
         )
-        lyrics_error = None
-        if isinstance(lyrics_data, Exception):
-            lyrics_data, lyrics_error = None, lyrics_data
-        official_data = official[1][0] if not isinstance(official, Exception) and official[1] else None
+        lyrics, official = ([] if isinstance(r, Exception) else r[1] for r in results)
+        if not lyrics and not official:
+            error = next((r for r in results if isinstance(r, Exception)), None)
+            raise error or ValueError(f"Could not resolve: {query}")
 
-        base = lyrics_data
-        if base is None and official_data:
-            base = await _extract_single(official_data.get('url') or official_data.get('webpage_url', ''))
-        if base is None:
-            raise lyrics_error or ValueError(f"Could not resolve: {query}")
+        def same(a: dict, b: dict) -> bool:
+            return _same_song(a.get('title', ''), b.get('title', ''), a.get('duration') or 0, b.get('duration') or 0)
+
+        # YouTube may refuse a video (bot check, age limit, region), so have other
+        # uploads of the same song at hand.
+        first, *others = [*lyrics[:1], *official, *lyrics[1:]]
+        candidates = {t['url']: t for t in (first, *(t for t in others if t in official or same(t, first)))}
+
+        error = None
+        for track in list(candidates.values())[:3]:
+            try:
+                base = await _extract_single(track['url'])
+            except Exception as e:
+                error = error or e   # the best match's reason is the one worth reporting
+                continue
+            if base:
+                break
+        else:
+            raise error or ValueError(f"Could not resolve: {query}")
 
         # Overlay title and thumbnail from the official result — but ONLY if it's
         # actually the same song as what we're about to play. The lyrics search and
         # official search are two independent YouTube searches; if their top hits
         # aren't the same track, mixing them gives you the wrong audio with a
         # mismatched (but "correct-looking") title/thumbnail.
-        if lyrics_data and official_data and _same_song(
-            lyrics_data.get('title', ''), official_data.get('title', ''),
-            lyrics_data.get('duration') or 0, official_data.get('duration') or 0,
-        ):
-            base = dict(base)   # don't mutate the original
-            base['title']     = official_data.get('title', base.get('title', 'Unknown'))
-            base['thumbnail'] = _best_thumbnail(official_data) or base.get('thumbnail', '')
+        if official and same(base, official[0]):
+            base['title']     = official[0].get('title', base.get('title', 'Unknown'))
+            base['thumbnail'] = _best_thumbnail(official[0]) or base.get('thumbnail', '')
         # else: keep base's own title/thumbnail — self-consistent with the audio
         # that's actually going to play.
 

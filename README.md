@@ -54,11 +54,11 @@ The `./data/guilds` mount holds all per-server settings: autorole, saved embeds,
 Without cookies, some YouTube videos (age-restricted, region-locked, etc.) will fail. To add them:
 
 1. Install the browser extension **Get cookies.txt LOCALLY** (available for Chrome and Firefox).
-2. Go to [youtube.com](https://youtube.com) while logged in.
-3. Click the extension and export cookies in **Netscape format**.
+2. Open a private window, log in to [youtube.com](https://youtube.com), then open `https://www.youtube.com/robots.txt` in the same tab. For age-restricted songs, the account has to be over 18.
+3. Click the extension and export cookies in **Netscape format**, then close the private window. YouTube replaces the cookies of a session you keep using, which would make the exported file stop working.
 4. Save the file as `cookies.txt` and place it in your mounted `./config` folder.
 
-The path inside the container is `config/cookies.txt`, which is what yt-dlp looks for automatically.
+The path inside the container is `config/cookies.txt`, which is what yt-dlp looks for automatically. Restart the bot after changing it; the log then says whether a YouTube login was found.
 
 If you don't want to use cookies at all, just don't add the file — the bot will still work for most content.
 

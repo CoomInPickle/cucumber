@@ -66,12 +66,9 @@ def _install_log_capture():
     handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
     )
-    root = logging.getLogger()
+    root = logging.getLogger()   # discord.py's messages end up here too
     if not any(isinstance(h, _LogHandler) for h in root.handlers):
         root.addHandler(handler)
-    discord_log = logging.getLogger("discord")
-    if not any(isinstance(h, _LogHandler) for h in discord_log.handlers):
-        discord_log.addHandler(handler)
     if not isinstance(sys.stdout, _StdoutCapture):
         sys.stdout = _StdoutCapture(sys.stdout)
 
