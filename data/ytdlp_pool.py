@@ -24,7 +24,25 @@ from concurrent.futures.process import BrokenProcessPool
 import yt_dlp
 from data.variables import Timestamp
 
+
+class _ErrorLog:
+    """Keeps yt-dlp's last error, so the bot can say why a lookup failed
+    ('ignoreerrors' makes yt-dlp return None without a reason)."""
+    last = ''
+
+    def debug(self, msg):
+        pass
+
+    info = warning = debug
+
+    def error(self, msg):
+        self.last = msg
+
+
+_errors = _ErrorLog()
+
 YTDL_OPTIONS = {
+    'logger': _errors,
     'format': 'bestaudio[abr<=96]/bestaudio/best',
     'outtmpl': '%(extractor)s-%(id)s-%(title)s.%(ext)s',
     'restrictfilenames': True,
@@ -80,40 +98,51 @@ def _slim(info: dict) -> dict:
     return {k: info[k] for k in _TRACK_FIELDS if info.get(k) is not None}
 
 
+def _reason() -> str:
+    """The last error in words that make sense in Discord."""
+    if "not a bot" in _errors.last:
+        return ("YouTube is asking this bot to prove it isn't one. "
+                "Try again, or add fresh cookies (see Cookies in the README).")
+    return _errors.last.removeprefix('ERROR: ').split(' See  http')[0][:300]
+
+
 def _worker_extract_single(query: str):
+    """Returns (track, error)."""
+    _errors.last = ''
     try:
         info = _ytdl.extract_info(query, download=False)
-        if info is None:
-            return None
-        if 'entries' in info:
+        if info and 'entries' in info:
             info = next((e for e in info['entries'] if e), None)
-        return _slim(info) if info else None
+        return (_slim(info), '') if info else (None, _reason())
     except Exception as e:
-        print(f"{Timestamp()} [yt-dlp] extract error: {e}")
-        return None
+        return None, str(e)
 
 
 def _worker_extract_flat(url: str, limit: int | None):
-    """Returns (is_playlist, tracks). Playlist entries are metadata only; a link
+    """Returns (is_playlist, tracks, error). Playlist entries are metadata only; a link
     to a single video comes back fully extracted and ready to play."""
+    _errors.last = ''
     try:
         _ytdl_flat.params['playlistend'] = limit
         info = _ytdl_flat.extract_info(url, download=False)
         if info is None:
-            return False, []
+            return False, [], _reason()
         if 'entries' in info:
-            return True, [_slim(e) for e in info['entries'] if e]
-        return False, [_slim(info)]
+            tracks = [_slim(e) for e in info['entries'] if e]
+            return True, tracks, '' if tracks else _reason()
+        return False, [_slim(info)], ''
     except Exception as e:
-        print(f"{Timestamp()} [yt-dlp] playlist extract error: {e}")
-        return False, []
+        return False, [], str(e)
 
 
 def _worker_extract_generic(query: str):
     try:
         info = _ytdl_generic.extract_info(query, download=False)
         # Keep all entries: an Instagram carousel has one per photo/video.
-        return _ytdl_generic.sanitize_info(info) if info else None
+        if info:
+            return _ytdl_generic.sanitize_info(info)
+        print(f"{Timestamp()} [yt-dlp] {query}: {_errors.last}")
+        return None
     except Exception as e:
         print(f"{Timestamp()} [yt-dlp] generic extract error: {e}")
         return None
@@ -164,12 +193,24 @@ async def warm_up():
     await _run(_worker_ping)
 
 
+def _raise_if_failed(query: str, error: str):
+    if error:
+        print(f"{Timestamp()} [yt-dlp] {query}: {error}")
+        raise ValueError(error)
+
+
 async def extract_single(query: str) -> dict | None:
-    return await _run(_worker_extract_single, query)
+    """None means nothing was found. Raises ValueError with the reason if yt-dlp failed."""
+    track, error = await _run(_worker_extract_single, query)
+    _raise_if_failed(query, error)
+    return track
 
 
 async def extract_flat(url: str, limit: int | None = None) -> tuple[bool, list[dict]]:
-    return await _run(_worker_extract_flat, url, limit)
+    """(is_playlist, tracks). Raises ValueError with the reason if yt-dlp failed."""
+    is_playlist, tracks, error = await _run(_worker_extract_flat, url, limit)
+    _raise_if_failed(url, error)
+    return is_playlist, tracks
 
 
 async def extract_generic(query: str) -> dict | None:

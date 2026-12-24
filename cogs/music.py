@@ -275,15 +275,16 @@ class Song:
             _extract_flat(f"ytsearch1:{query} official"),
             return_exceptions=True
         )
+        lyrics_error = None
         if isinstance(lyrics_data, Exception):
-            lyrics_data = None
+            lyrics_data, lyrics_error = None, lyrics_data
         official_data = official[1][0] if not isinstance(official, Exception) and official[1] else None
 
         base = lyrics_data
         if base is None and official_data:
             base = await _extract_single(official_data.get('url') or official_data.get('webpage_url', ''))
         if base is None:
-            raise ValueError(f"Could not resolve: {query}")
+            raise lyrics_error or ValueError(f"Could not resolve: {query}")
 
         # Overlay title and thumbnail from the official result — but ONLY if it's
         # actually the same song as what we're about to play. The lyrics search and
