@@ -1,0 +1,10 @@
+# Keep credentials and local state out of the image
+.env
+.git
+.github
+config/
+data/guilds/
+session.json
+**/__pycache__/
+.venv/
+venv/

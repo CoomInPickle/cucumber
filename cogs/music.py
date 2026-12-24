@@ -7,17 +7,20 @@ import random
 import time
 import json
 import os
+import re
 import shlex
 import difflib
 from data.permissions import require
 from data.variables import Timestamp
-from data.ytdlp_pool import extract_single as _extract_single, extract_playlist_flat as _extract_playlist_flat
+from data.ytdlp_pool import extract_single as _extract_single, extract_flat as _extract_flat, warm_up as _warm_up_ytdlp
 from data.spotify import (
+    expand_url as _expand_spotify_url,
     is_spotify_url as _is_spotify_url,
     resolve as _resolve_spotify,
     is_enabled_for_guild as _spotify_enabled_for_guild,
 )
 from data.deezer import (
+    expand_url as _expand_deezer_url,
     is_deezer_url as _is_deezer_url,
     resolve as _resolve_deezer,
 )
@@ -37,6 +40,8 @@ EMOJI_STOP  = "<:stop:1496536014620201235>"
 
 FRAME_SIZE    = 3840  # discord.py PCM frame size (20ms @ 48kHz stereo 16-bit)
 GUILDS_DIR    = "data/guilds"
+PREFETCH      = 2     # how many upcoming songs to keep ready to play
+URL_LIFETIME  = 3 * 3600  # assumed lifetime of a stream URL that doesn't state its own
 
 _DEFAULT_SETTINGS = {
     "defaults": {
@@ -122,6 +127,7 @@ class MixedSource(discord.AudioSource):
         if progress >= 1.0:
             self._done = True
             self.src_a.cleanup()
+            self.src_a = self.src_b   # let go of the finished song
 
         return mixed
 
@@ -139,19 +145,17 @@ class MixedSource(discord.AudioSource):
             pass
 
 
-import re as _re
-
-_TITLE_NOISE = _re.compile(
+_TITLE_NOISE = re.compile(
     r'\s*[\(\[（【][^\)\]）】]*?'
     r'(?:official|lyrics?|audio|video|hd|hq|4k|remaster|explicit|clean|live|acoustic|radio\s*edit|visuali[sz]er|\d{4})'
     r'[^\)\]）】]*?'
     r'[\)\]）】]',
-    _re.IGNORECASE
+    re.IGNORECASE
 )
 
 def _clean_title(raw: str) -> str:
     title = _TITLE_NOISE.sub('', raw)
-    title = _re.sub(r'\s*-\s*Topic\s*$', '', title, flags=_re.IGNORECASE)
+    title = re.sub(r'\s*-\s*Topic\s*$', '', title, flags=re.IGNORECASE)
     return title.strip(' -\u2013\u2014')
 
 
@@ -170,20 +174,82 @@ def _same_song(a_title: str, b_title: str, a_dur: int, b_dur: int) -> bool:
     return ratio >= 0.55
 
 
+_EXPIRE_RE = re.compile(r'[?&/]expire[=/](\d+)')
+
+
 class Song:
-    __slots__ = ('title', 'url', 'webpage_url', 'thumbnail', 'duration', 'requester', 'http_headers')
+    """
+    One track. It starts out either resolved (built from full yt-dlp data) or
+    as a placeholder that only knows a link or a search text. ensure() turns a
+    placeholder into something playable, and refreshes a stream URL that has
+    expired since, so call it before playing any song.
+    """
+    __slots__ = ('title', 'url', 'webpage_url', 'thumbnail', 'duration', 'requester',
+                 'http_headers', 'query', '_expires', '_task')
 
     def __init__(self, data: dict, requester=None):
-        raw_title        = data.get('title', 'Unknown')
-        self.title       = _clean_title(raw_title)
-        self.url         = data.get('url', '')
-        self.webpage_url = data.get('webpage_url', data.get('url', ''))
-        self.thumbnail   = data.get('thumbnail', '')
-        self.duration    = data.get('duration') or 0
-        self.requester   = requester
+        self.requester    = requester
+        self.query        = ''
+        self.title        = _clean_title(data.get('title') or 'Unknown')
+        self.webpage_url  = data.get('webpage_url') or data.get('url') or ''
+        self.thumbnail    = data.get('thumbnail') or ''
+        self.duration     = data.get('duration') or 0
+        self._task        = None
+        self._set_stream(data)
+
+    def _set_stream(self, data: dict):
+        self.url = data.get('url') or ''
         # yt-dlp's media URLs can require the same HTTP headers used during extraction.
         # Keep these with the resolved stream so ffmpeg makes an equivalent request.
         self.http_headers = dict(data.get('http_headers') or {})
+        match = _EXPIRE_RE.search(self.url)
+        self._expires = int(match.group(1)) if match else time.time() + URL_LIFETIME
+
+    @classmethod
+    def placeholder(cls, requester, *, query: str = '', entry: dict | None = None) -> 'Song':
+        """A song to look up later, from a search text or a flat playlist entry."""
+        entry = entry or {}
+        link  = entry.get('url') or entry.get('webpage_url') or ''
+        song  = cls({
+            'title':       entry.get('title') or query,
+            'webpage_url': link,
+            'thumbnail':   entry.get('thumbnail') or (_best_thumbnail(entry) if entry else ''),
+            'duration':    entry.get('duration'),
+        }, requester)
+        song.url   = ''
+        song.query = query
+        return song
+
+    @property
+    def ready(self) -> bool:
+        """True if there is a stream URL that won't expire partway through the song.
+        The margin is capped, or a very long mix would count as expired from the start."""
+        return bool(self.url) and time.time() + min(self.duration, 3600) + 60 < self._expires
+
+    async def ensure(self):
+        """Make the song playable. Raises ValueError if it can't be found.
+        Callers that overlap share one lookup."""
+        if self.ready:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._load())
+        await asyncio.shield(self._task)
+
+    async def _load(self):
+        if self.webpage_url:
+            data = await _extract_single(self.webpage_url)
+            if not data or not data.get('url'):
+                raise ValueError(f"Could not resolve: {self.title}")
+            self._set_stream(data)
+            self.thumbnail = self.thumbnail or data.get('thumbnail') or ''
+            self.duration  = data.get('duration') or self.duration
+            if self.title == 'Unknown':
+                self.title = _clean_title(data.get('title') or 'Unknown')
+            return
+
+        found = await Song.resolve(self.query, self.requester)
+        for field in ('title', 'url', 'webpage_url', 'thumbnail', 'duration', 'http_headers', '_expires'):
+            setattr(self, field, getattr(found, field))
 
     def duration_str(self) -> str:
         m, s = divmod(int(self.duration), 60)
@@ -201,25 +267,22 @@ class Song:
                 raise ValueError(f"Could not resolve: {query}")
             return cls(data, requester)
 
-        # For text searches, fetch lyrics video (audio) and official video (metadata) in parallel.
-        # Lyrics videos have clean audio with no intros; official videos have the right
-        # title, thumbnail, and album art.
-        lyrics_query   = f"{query} lyrics"
-        official_query = f"{query} official"
-
-        lyrics_data, official_data = await asyncio.gather(
-            _extract_single(lyrics_query),
-            _extract_single(official_query),
+        # For text searches, play the lyrics video (clean audio, no intros) but show the
+        # title and thumbnail of the official video. Only the lyrics video needs a
+        # stream, so the official one is just a cheap search without extraction.
+        lyrics_data, official = await asyncio.gather(
+            _extract_single(f"ytsearch1:{query} lyrics"),
+            _extract_flat(f"ytsearch1:{query} official"),
             return_exceptions=True
         )
+        if isinstance(lyrics_data, Exception):
+            lyrics_data = None
+        official_data = official[1][0] if not isinstance(official, Exception) and official[1] else None
 
-        # If both failed we have nothing
-        if lyrics_data is None and official_data is None:
-            raise ValueError(f"Could not resolve: {query}")
-
-        # Use lyrics data as the base (has the audio URL we want)
-        base = lyrics_data if lyrics_data and not isinstance(lyrics_data, Exception) else official_data
-        if isinstance(base, Exception) or base is None:
+        base = lyrics_data
+        if base is None and official_data:
+            base = await _extract_single(official_data.get('url') or official_data.get('webpage_url', ''))
+        if base is None:
             raise ValueError(f"Could not resolve: {query}")
 
         # Overlay title and thumbnail from the official result — but ONLY if it's
@@ -227,11 +290,7 @@ class Song:
         # official search are two independent YouTube searches; if their top hits
         # aren't the same track, mixing them gives you the wrong audio with a
         # mismatched (but "correct-looking") title/thumbnail.
-        have_both = (
-            official_data and not isinstance(official_data, Exception)
-            and lyrics_data and not isinstance(lyrics_data, Exception)
-        )
-        if have_both and _same_song(
+        if lyrics_data and official_data and _same_song(
             lyrics_data.get('title', ''), official_data.get('title', ''),
             lyrics_data.get('duration') or 0, official_data.get('duration') or 0,
         ):
@@ -242,20 +301,6 @@ class Song:
         # that's actually going to play.
 
         return cls(base, requester)
-
-    @classmethod
-    async def resolve_fast(cls, query: str, requester=None) -> 'Song':
-        """Single-search resolve — used when playback lands on an unresolved
-        Spotify/Deezer stub (e.g. shuffle + fast skip) and needs something
-        playable immediately. Skips the lyrics+official double-search that
-        Song.resolve() normally does, since that doubles yt-dlp process-pool
-        load at exactly the moment it's already under pressure from the
-        background resolver. The background resolver will still overwrite
-        this queue slot with the fully-enriched version once it gets to it."""
-        data = await _extract_single(f"ytsearch1:{query}")
-        if data is None:
-            raise ValueError(f"Could not resolve: {query}")
-        return cls(data, requester)
 
 
 def _best_thumbnail(data: dict) -> str:
@@ -273,8 +318,7 @@ def _best_thumbnail(data: dict) -> str:
             url = best['url']
             # YouTube often has a maxresdefault that isn't in the thumbnails list —
             # swap it in if the URL looks like a YouTube video thumbnail
-            import re as _r
-            yt_vid = _r.search(r'/vi(?:_webp)?/([A-Za-z0-9_-]{11})/', url)
+            yt_vid = re.search(r'/vi(?:_webp)?/([A-Za-z0-9_-]{11})/', url)
             if yt_vid:
                 maxres = f"https://i.ytimg.com/vi/{yt_vid.group(1)}/maxresdefault.jpg"
                 return maxres
@@ -285,52 +329,63 @@ def _best_thumbnail(data: dict) -> str:
 
 class GuildPlayer:
     def __init__(self, guild_id: int):
-        cfg = _load_settings(guild_id)   # per-guild — re-read on each player creation
-        d   = cfg.get("defaults", {})
+        self.guild_id     = guild_id
+        self.connect_lock = asyncio.Lock()
 
         self.queue:         list[Song]                 = []
         self.history:       list[Song]                 = []
         self.current:       Song | None                = None
         self.text_channel:  discord.TextChannel | None = None
         self.embed_msg:     discord.Message | None     = None
-        self.loop:          bool  = bool(d.get("loop",       False))
-        self.loop_queue:    bool  = bool(d.get("loop_queue", False))
-        self.radio:         bool  = bool(d.get("radio",      False))
         self.radio_preview: list[Song] = []
         self.start_time:    float = 0.0
-        self.eq_swapping:   bool  = False
-        self.paused:        bool  = False
-        self.fade:          bool  = bool(d.get("crossfade",  False))
-        self.fade_duration: float = float(cfg.get("crossfade_duration", 6.0))
-        self.fading:        bool  = False
-        self.next_song:     Song | None = None
+        self.paused_at:     float = 0.0
+        self.starting:      bool  = False   # looking up the next song; nothing is audible yet
         self._fade_task:    asyncio.Task | None = None
         self.queue_msg:     discord.Message | None = None
         self._last_skip:    float = 0.0
+        self._apply_defaults()
+
+    def _apply_defaults(self):
+        # Re-read each time, so a change on the dashboard counts from the next session.
+        cfg = _load_settings(self.guild_id)
+        d   = cfg.get("defaults", {})
+        self.loop:          bool  = bool(d.get("loop",       False))
+        self.loop_queue:    bool  = bool(d.get("loop_queue", False))
+        self.radio:         bool  = bool(d.get("radio",      False))
+        self.fade:          bool  = bool(d.get("crossfade",  False))
+        self.fade_duration: float = float(cfg.get("crossfade_duration", 6.0))
 
     @property
-    def elapsed(self) -> int:
-        return int(time.time() - self.start_time) if self.start_time else 0
+    def elapsed(self) -> float:
+        if not self.start_time:
+            return 0.0
+        return (self.paused_at or time.time()) - self.start_time
+
+    def pause_clock(self):
+        self.paused_at = self.paused_at or time.time()
+
+    def resume_clock(self):
+        if self.paused_at:
+            self.start_time += time.time() - self.paused_at
+            self.paused_at = 0.0
+
+    def cancel_fade(self):
+        if self._fade_task and self._fade_task is not asyncio.current_task():
+            self._fade_task.cancel()
+        self._fade_task = None
 
     def clear(self):
         self.queue.clear()
         self.history.clear()
         self.radio_preview.clear()
         self.current     = None
-        self.loop        = False
-        self.loop_queue  = False
-        self.radio       = False
         self.start_time  = 0.0
-        self.eq_swapping = False
-        self.paused      = False
-        self.fade        = False
-        self.fading      = False
-        self.next_song   = None
-        if self._fade_task:
-            self._fade_task.cancel()
-        self._fade_task = None
+        self.paused_at   = 0.0
+        self.cancel_fade()
         self.queue_msg  = None
         self._last_skip = 0.0
+        self._apply_defaults()
 
 
 class MusicView(discord.ui.View):
@@ -363,6 +418,18 @@ class Music(commands.Cog):
     def __init__(self, client: commands.Bot):
         self.client   = client
         self._players: dict[int, GuildPlayer] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    async def cog_load(self):
+        self._spawn(_warm_up_ytdlp())
+
+    def _spawn(self, coro) -> asyncio.Task:
+        """Run something in the background. asyncio only keeps a weak reference
+        to tasks, so hold on to it until it's done."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def get_player(self, guild_id: int) -> GuildPlayer:
         if guild_id not in self._players:
@@ -399,20 +466,23 @@ class Music(commands.Cog):
         gp = self.get_player(guild_id)
         await self._delete_embed(gp)
         if gp.text_channel:
-            gp.embed_msg = await gp.text_channel.send(
-                embed=self._build_embed(song, gp, vc),
-                view=MusicView(self, guild_id, paused=False)
-            )
+            try:
+                gp.embed_msg = await gp.text_channel.send(
+                    embed=self._build_embed(song, gp, vc),
+                    view=MusicView(self, guild_id, paused=False)
+                )
+            except discord.HTTPException as e:
+                print(f"{Timestamp()} [Music] Couldn't post the player: {e}")
 
     async def _delete_embed(self, gp: GuildPlayer):
         if gp.embed_msg:
             try:
                 await gp.embed_msg.delete()
-            except discord.NotFound:
+            except discord.HTTPException:
                 pass
             gp.embed_msg = None
 
-    def _make_raw_source(self, song: Song, eq_filter: str = "") -> discord.PCMVolumeTransformer:
+    def _make_raw_source(self, song: Song, eq_filter: str = "", seek: float = 0) -> discord.PCMVolumeTransformer:
         options = f"-vn -af {eq_filter}" if eq_filter else "-vn"
 
         # YouTube media URLs are signed and can reject a request if ffmpeg does not
@@ -427,6 +497,8 @@ class Music(commands.Cog):
         if headers:
             header_blob = ''.join(f"{k}: {v}\r\n" for k, v in headers.items())
             before += f" -headers {shlex.quote(header_blob)}"
+        if seek:
+            before = f"-ss {seek:.2f} {before}"
 
         return discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(
@@ -441,173 +513,157 @@ class Music(commands.Cog):
                           crossfade_from: discord.PCMVolumeTransformer | None = None):
         gp = self.get_player(guild_id)
 
-        # Spotify/Deezer stubs start as just a search-string title with no url —
-        # if playback reaches one before the background resolver gets to it
-        # (e.g. shuffle + fast skip), resolve it here instead of trying to
-        # play an empty audio source. Uses resolve_fast (single search) rather
-        # than the full lyrics+official double-search, since that doubles
-        # yt-dlp process-pool load at exactly the moment it's already busy.
-        if not song.url and not song.webpage_url:
-            try:
-                song = await Song.resolve_fast(song.title, song.requester)
-            except Exception as e:
-                print(f"{Timestamp()} [Music] On-demand resolve failed for '{song.title}': {e}")
-                return await self._advance(vc, guild_id)
+        failed = False
+        gp.starting = True
+        try:
+            await song.ensure()
+        except Exception as e:
+            print(f"{Timestamp()} [Music] Couldn't load '{song.title}', skipping it: {e}")
+            failed = True
+        finally:
+            gp.starting = False
+        if failed:
+            gp.current = None
+            return await self._advance(vc, guild_id)
 
+        if not vc.is_connected():
+            return   # stopped while the song was loading
+
+        gp.cancel_fade()
         gp.current    = song
         gp.start_time = time.time()
-        gp.paused = False
-        gp.fading = False
-        gp.next_song = None
+        gp.paused_at  = 0.0
 
         eq_cog    = self.client.get_cog("Equalizer")
         eq_filter = eq_cog.eq_settings.get(guild_id, "") if eq_cog else ""
 
-        new_src = self._make_raw_source(song, eq_filter)
-
-        if crossfade_from is not None:
-            # Wrap both sources in the mixer — no vc.stop() needed
-            source = MixedSource(crossfade_from, new_src, gp.fade_duration)
-        else:
-            source = new_src
+        source = self._make_raw_source(song, eq_filter)
 
         def after_play(err):
             if err:
                 print(f"{Timestamp()} [Music] Playback error: {err}")
-            self.client.loop.create_task(self._advance(vc, guild_id))
+            # This runs in the audio thread. create_task() from here wouldn't wake
+            # the event loop, which delays the next song until something else does.
+            asyncio.run_coroutine_threadsafe(self._advance(vc, guild_id), self.client.loop)
 
         if crossfade_from is not None and vc.is_playing():
-            # Replace the source in-place — discord.py supports this via vc.source assignment
-            vc.source = source
+            # Wrap both sources in the mixer and swap it in, without stopping playback
+            vc.source = MixedSource(crossfade_from, source, gp.fade_duration)
         else:
             vc.play(source, after=after_play)
 
-        await self._send_now_playing(guild_id, song, vc)
         print(f"{Timestamp()} [{vc.guild.name}] Now playing: {song.title}")
 
+        # Get the next songs ready while this one plays
+        self.prefetch(gp)
         if gp.radio and len(gp.radio_preview) < 2:
             radio_cog = self.client.get_cog("Radio")
             if radio_cog:
-                asyncio.create_task(radio_cog.preload(guild_id, song))
+                self._spawn(radio_cog.preload(guild_id, song))
 
         # Schedule the crossfade trigger if fade is on and duration is known
         if gp.fade and song.duration > gp.fade_duration + 2:
-            trigger_at = song.duration - gp.fade_duration
-            if gp._fade_task:
-                gp._fade_task.cancel()
             gp._fade_task = asyncio.create_task(
-                self._trigger_crossfade(vc, guild_id, trigger_at)
+                self._trigger_crossfade(vc, guild_id, song, song.duration - gp.fade_duration)
             )
 
-    async def _trigger_crossfade(self, vc: discord.VoiceClient, guild_id: int, wait: float):
-        """
-        Waits until (duration - FADE_DURATION) seconds have elapsed, then resolves
-        the next song and starts the MixedSource crossfade while the current song
-        is still playing.
-        """
-        await asyncio.sleep(wait)
+        await self._send_now_playing(guild_id, song, vc)
 
+    def prefetch(self, gp: GuildPlayer):
+        """Look up the next few songs in the background. The rest of the queue waits:
+        looking up a whole playlist at once gets the bot rate-limited by YouTube, and
+        the stream URLs would expire before their turn."""
+        for song in gp.queue[:PREFETCH]:
+            if not song.ready:
+                self._spawn(self._prefetch_one(song))
+
+    @staticmethod
+    async def _prefetch_one(song: Song):
+        try:
+            await song.ensure()
+        except Exception:
+            pass   # tried again, and reported, when its turn comes
+
+    async def _trigger_crossfade(self, vc: discord.VoiceClient, guild_id: int, song: Song, trigger_at: float):
+        """
+        Waits until `song` has played for trigger_at seconds, then starts the
+        MixedSource crossfade into the next song while it is still playing.
+        """
         gp = self.get_player(guild_id)
-        if not vc.is_connected() or not vc.is_playing() or gp.fading:
+        while gp.elapsed < trigger_at:   # the clock stops while paused
+            await asyncio.sleep(max(trigger_at - gp.elapsed, 0.5))
+
+        if gp.current is not song or not vc.is_connected() or not vc.is_playing() or gp.loop:
             return
 
-        # Work out what comes next (same logic as _advance, without consuming yet)
-        next_song = None
-        if gp.queue:
-            next_song = gp.queue[0]
-        elif gp.radio and gp.radio_preview:
-            next_song = gp.radio_preview[0]
+        source = gp.queue if gp.queue else gp.radio_preview if gp.radio else []
+        if not source or not source[0].ready:
+            return   # not loaded in time, so change over normally at the end
 
-        if not next_song:
-            return
+        next_song = source.pop(0)
+        gp.history.append(song)
+        del gp.history[:-50]
+        if gp.loop_queue:
+            gp.queue.append(song)
 
-        # Make sure the next song has a resolved stream URL
-        if not next_song.url:
-            return
-
-        gp.fading    = True
-        gp.next_song = next_song
-
-        # Hold a reference to the outgoing source before we swap
-        outgoing = vc.source
-
-        # Consume the next song from whichever list it came from
-        if gp.queue and gp.queue[0] is next_song:
-            gp.queue.pop(0)
-        elif gp.radio and gp.radio_preview and gp.radio_preview[0] is next_song:
-            gp.radio_preview.pop(0)
-
-        # Push current into history
-        if gp.current:
-            gp.history.append(gp.current)
-            if len(gp.history) > 50:
-                gp.history.pop(0)
-            if gp.loop_queue:
-                gp.queue.append(gp.current)
-
-        # Start the crossfade — this replaces the source without stopping playback
-        await self._play_song(vc, next_song, guild_id, crossfade_from=outgoing)
+        await self._play_song(vc, next_song, guild_id, crossfade_from=vc.source)
 
     async def _advance(self, vc: discord.VoiceClient, guild_id: int):
         if not vc.is_connected():
             return
         gp = self.get_player(guild_id)
-        if gp.eq_swapping:
-            return
-
-        # If a crossfade already handled the transition, _advance is a no-op
-        if gp.fading:
-            gp.fading    = False
-            gp.next_song = None
-            return
-
-        if gp._fade_task and not gp._fade_task.done():
-            gp._fade_task.cancel()
-            gp._fade_task = None
+        if vc.is_playing() or vc.is_paused() or gp.starting:
+            return   # something else already started the next song
+        gp.cancel_fade()
 
         current = gp.current
 
         if current:
             if gp.loop:
-                try:
-                    fresh = await Song.resolve(current.webpage_url, current.requester)
-                    await self._play_song(vc, fresh, guild_id)
-                except Exception as e:
-                    print(f"{Timestamp()} [Music] Loop re-resolve failed: {e}")
-                return
+                return await self._play_song(vc, current, guild_id)
 
             gp.history.append(current)
-            if len(gp.history) > 50:
-                gp.history.pop(0)
-
+            del gp.history[:-50]
             if gp.loop_queue:
                 gp.queue.append(current)
+            gp.current = None
 
         if gp.queue:
-            next_song = gp.queue.pop(0)
-            await self._play_song(vc, next_song, guild_id)
-            return
+            return await self._play_song(vc, gp.queue.pop(0), guild_id)
 
-        if gp.radio:
-            radio_cog = self.client.get_cog("Radio")
-            if radio_cog:
-                if gp.radio_preview:
-                    next_song = gp.radio_preview.pop(0)
-                else:
-                    next_song = await radio_cog.fetch_next(guild_id, current)
+        last = gp.history[-1] if gp.history else None
+        if gp.radio and last:
+            next_song = None
+            if gp.radio_preview:
+                next_song = gp.radio_preview.pop(0)
+            else:
+                radio_cog = self.client.get_cog("Radio")
+                if radio_cog:
+                    gp.starting = True
+                    try:
+                        next_song = await radio_cog.fetch_next(guild_id, last)
+                    finally:
+                        gp.starting = False
+            # A song may have been queued while the radio was searching
+            if gp.queue:
                 if next_song:
-                    await self._play_song(vc, next_song, guild_id)
-                    return
+                    gp.radio_preview.insert(0, next_song)
+                next_song = gp.queue.pop(0)
+            if next_song:
+                return await self._play_song(vc, next_song, guild_id)
 
-        gp.current = None
         await self._delete_embed(gp)
         await self._delayed_cleanup(vc, guild_id)
 
     async def _delayed_cleanup(self, vc: discord.VoiceClient, guild_id: int):
         await asyncio.sleep(300)
         gp = self.get_player(guild_id)
-        if vc.is_connected() and not vc.is_playing() and not vc.is_paused() and not gp.queue:
+        if vc.is_connected() and not self._busy(vc, gp) and not gp.queue:
             await self._cleanup(vc, guild_id)
+
+    @staticmethod
+    def _busy(vc: discord.VoiceClient, gp: GuildPlayer) -> bool:
+        return vc.is_playing() or vc.is_paused() or gp.starting
 
     async def _cleanup(self, vc: discord.VoiceClient, guild_id: int):
         gp = self.get_player(guild_id)
@@ -619,170 +675,41 @@ class Music(commands.Cog):
         await vc.disconnect()
         print(f"{Timestamp()} [{vc.guild.name}] Disconnected (cleanup).")
 
-    async def _resolve_queue_background(self, gp: GuildPlayer, stubs: list['Song'], entries: list[dict], requester):
-        sem = asyncio.Semaphore(4)  # cap concurrent lookups so we don't get rate-limited
+    async def _lookup(self, query: str, requester, guild_id: int) -> tuple[list[Song], str | None]:
+        """Turn whatever was given to /play into songs, plus a name for what was
+        loaded if it's more than one song. Raises ValueError with a message for
+        the user if there's nothing to play.
 
-        async def _resolve_one(stub: 'Song', entry: dict):
-            url = entry.get('url') or entry.get('webpage_url', '')
-            if not url:
-                return
-            async with sem:
-                try:
-                    data = await _extract_single(url)
-                    if not data:
-                        return
-                    # Match by identity, not position — the queue may have been
-                    # shuffled or edited since this stub was queued.
-                    try:
-                        idx = gp.queue.index(stub)
-                    except ValueError:
-                        return  # stub is no longer in the queue (removed/cleared)
-                    gp.queue[idx] = Song(data, requester)
-                except Exception:
-                    pass
+        Spotify and Deezer never give out actual audio, so their links become
+        "Artist - Title" searches on YouTube (see data/spotify.py, data/deezer.py)."""
+        if not query.startswith(('http://', 'https://')):
+            return [await Song.resolve(query, requester)], None
 
-        await asyncio.gather(*(_resolve_one(stub, entry) for stub, entry in zip(stubs, entries)))
+        for name, is_url, expand, resolve in (
+            ("Spotify", _is_spotify_url, _expand_spotify_url, _resolve_spotify),
+            ("Deezer",  _is_deezer_url,  _expand_deezer_url,  _resolve_deezer),
+        ):
+            url = await expand(query)
+            if not is_url(url):
+                continue
+            if name == "Spotify" and not _spotify_enabled_for_guild(guild_id):
+                raise ValueError("Spotify links aren't enabled for this server. "
+                                 "An admin can turn them on from the dashboard.")
+            queries = await resolve(url)
+            if not queries:
+                hint = (" Make sure SPOTIFY_CLIENT_ID/SPOTIFY_CLIENT_SECRET are set correctly."
+                        if name == "Spotify" else "")
+                raise ValueError(f"Couldn't find anything at that {name} link.{hint}")
+            songs = [Song.placeholder(requester, query=q) for q in queries]
+            return songs, f"{name} playlist" if len(songs) > 1 else None
 
-    async def _resolve_spotify_queue_background(self, gp: GuildPlayer, stubs: list['Song'], queries: list[str], requester):
-        """Same idea as _resolve_queue_background, but for Spotify-sourced tracks —
-        each 'entry' here is just a search string, not a yt-dlp flat-playlist entry,
-        so it goes through Song.resolve() (a real YouTube search) instead of a
-        direct URL extraction."""
-        sem = asyncio.Semaphore(4)  # cap concurrent YouTube searches so we don't get rate-limited
-
-        async def _resolve_one(stub: 'Song', search_query: str):
-            async with sem:
-                try:
-                    song = await Song.resolve(search_query, requester)
-                    # Match by identity, not position — the queue may have been
-                    # shuffled or edited since this stub was queued.
-                    try:
-                        idx = gp.queue.index(stub)
-                    except ValueError:
-                        return  # stub is no longer in the queue (removed/cleared)
-                    gp.queue[idx] = song
-                except Exception:
-                    pass
-
-        await asyncio.gather(*(_resolve_one(stub, q) for stub, q in zip(stubs, queries)))
-
-    async def _play_from_spotify(self, interaction: discord.Interaction, vc: discord.VoiceClient,
-                                  gp: GuildPlayer, guild_id: int, url: str):
-        """Handles a /play call where the query was a Spotify track/playlist/album
-        link. Spotify never gives out actual audio, so this just turns the link
-        into one or more "Artist - Title" search strings and resolves each one on
-        YouTube exactly like a normal text search — see data/spotify.py."""
-        try:
-            queries = await _resolve_spotify(url)
-        except Exception as e:
-            return await interaction.followup.send(f"Couldn't read that Spotify link: {e}", ephemeral=True)
-
-        if not queries:
-            return await interaction.followup.send(
-                "Couldn't find anything at that Spotify link. Make sure "
-                "SPOTIFY_CLIENT_ID/SPOTIFY_CLIENT_SECRET are set correctly.", ephemeral=True)
-
-        if len(queries) == 1:
-            try:
-                song = await Song.resolve(queries[0], interaction.user)
-            except Exception as e:
-                return await interaction.followup.send(f"Error: {e}", ephemeral=True)
-
-            if vc.is_playing() or vc.is_paused() or gp.queue:
-                gp.queue.append(song)
-                await interaction.followup.send(f"Added **{song.title}** to queue (position {len(gp.queue)}).")
-            else:
-                await interaction.followup.send(f"Playing **{song.title}**")
-                await self._play_song(vc, song, guild_id)
-            return
-
-        # Playlist/album — resolve the first track now so playback can start
-        # immediately, queue placeholder stubs for the rest, and fill those in
-        # for real in the background (same pattern used for YouTube playlists).
-        try:
-            first_song = await Song.resolve(queries[0], interaction.user)
-        except Exception as e:
-            return await interaction.followup.send(f"Couldn't resolve the first track: {e}", ephemeral=True)
-
-        stubs = []
-        for search_query in queries[1:]:
-            stub               = Song.__new__(Song)
-            stub.title         = search_query
-            stub.url           = ''
-            stub.webpage_url   = ''
-            stub.thumbnail     = ''
-            stub.duration      = 0
-            stub.requester     = interaction.user
-            stub.http_headers  = {}
-            gp.queue.append(stub)
-            stubs.append(stub)
-
-        asyncio.create_task(self._resolve_spotify_queue_background(gp, stubs, queries[1:], interaction.user))
-
-        if vc.is_playing() or vc.is_paused():
-            gp.queue.insert(0, first_song)
-            await interaction.followup.send(f"Added Spotify playlist — **{len(queries)} tracks** to queue.")
-        else:
-            await interaction.followup.send(f"Loaded Spotify playlist — **{len(queries)} tracks**.")
-            await self._play_song(vc, first_song, guild_id)
-
-    async def _play_from_deezer(self, interaction: discord.Interaction, vc: discord.VoiceClient,
-                                gp: GuildPlayer, guild_id: int, url: str):
-        """Handles a /play call where the query was a Deezer track/album/playlist
-        link. Same idea as _play_from_spotify — Deezer doesn't hand out audio,
-        so this turns the link into "Artist - Title" search strings and resolves
-        each one on YouTube like a normal text search. See data/deezer.py."""
-        try:
-            queries = await _resolve_deezer(url)
-        except Exception as e:
-            return await interaction.followup.send(f"Couldn't read that Deezer link: {e}", ephemeral=True)
-
-        if not queries:
-            return await interaction.followup.send(
-                "Couldn't find anything at that Deezer link.", ephemeral=True)
-
-        if len(queries) == 1:
-            try:
-                song = await Song.resolve(queries[0], interaction.user)
-            except Exception as e:
-                return await interaction.followup.send(f"Error: {e}", ephemeral=True)
-
-            if vc.is_playing() or vc.is_paused() or gp.queue:
-                gp.queue.append(song)
-                await interaction.followup.send(f"Added **{song.title}** to queue (position {len(gp.queue)}).")
-            else:
-                await interaction.followup.send(f"Playing **{song.title}**")
-                await self._play_song(vc, song, guild_id)
-            return
-
-        try:
-            first_song = await Song.resolve(queries[0], interaction.user)
-        except Exception as e:
-            return await interaction.followup.send(f"Couldn't resolve the first track: {e}", ephemeral=True)
-
-        stubs = []
-        for search_query in queries[1:]:
-            stub = Song.__new__(Song)
-            stub.title = search_query
-            stub.url = ''
-            stub.webpage_url = ''
-            stub.thumbnail = ''
-            stub.duration = 0
-            stub.requester = interaction.user
-            stub.http_headers = {}
-            gp.queue.append(stub)
-            stubs.append(stub)
-
-        asyncio.create_task(self._resolve_spotify_queue_background(gp, stubs, queries[1:], interaction.user))
-
-        if vc.is_playing() or vc.is_paused():
-            gp.queue.insert(0, first_song)
-            await interaction.followup.send(
-                f"Added Deezer {'album' if len(queries) else ''} — **{len(queries)} tracks** to queue.")
-        else:
-            await interaction.followup.send(f"Loaded Deezer — **{len(queries)} tracks**.")
-            await self._play_song(vc, first_song, guild_id)
-
+        is_playlist, tracks = await _extract_flat(query)
+        if not tracks:
+            raise ValueError(f"Could not resolve: {query}")
+        if not is_playlist:
+            return [Song(tracks[0], requester)], None
+        songs = [Song.placeholder(requester, entry=t) for t in tracks]
+        return songs, "playlist" if len(songs) > 1 else None
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before, after):
@@ -801,11 +728,11 @@ class Music(commands.Cog):
             return await interaction.response.send_message("Not in a voice channel.", ephemeral=True)
         if vc.is_playing():
             vc.pause()
-            gp.paused = True
+            gp.pause_clock()
             btn.emoji = discord.PartialEmoji.from_str(EMOJI_PLAY)
         elif vc.is_paused():
             vc.resume()
-            gp.paused = False
+            gp.resume_clock()
             btn.emoji = discord.PartialEmoji.from_str(EMOJI_PAUSE)
         else:
             return await interaction.response.send_message("Nothing is playing.", ephemeral=True)
@@ -830,10 +757,7 @@ class Music(commands.Cog):
                     "Woah, slow down there, I can't DJ faster than that.", ephemeral=True)
         gp._last_skip = time.time()
         # Cancel any in-progress fade so skip feels instant
-        if gp._fade_task and not gp._fade_task.done():
-            gp._fade_task.cancel()
-            gp._fade_task = None
-        gp.fading = False
+        gp.cancel_fade()
         vc.stop()
         await interaction.response.defer()
 
@@ -842,6 +766,8 @@ class Music(commands.Cog):
             return
         gp = self.get_player(interaction.guild.id)
         vc = interaction.guild.voice_client
+        if not vc:
+            return await interaction.response.send_message("Not connected.", ephemeral=True)
         if not gp.history:
             return await interaction.response.send_message("No previous songs.", ephemeral=True)
         prev = gp.history.pop()
@@ -849,11 +775,11 @@ class Music(commands.Cog):
             gp.queue.insert(0, gp.current)
         gp.queue.insert(0, prev)
         gp.current = None
-        if gp._fade_task and not gp._fade_task.done():
-            gp._fade_task.cancel()
-            gp._fade_task = None
-        gp.fading = False
-        vc.stop()
+        gp.cancel_fade()
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        else:
+            self._spawn(self._advance(vc, interaction.guild.id))   # the queue had run out
         await interaction.response.defer()
 
     async def do_stop(self, interaction: discord.Interaction):
@@ -882,80 +808,63 @@ class Music(commands.Cog):
         gp       = self.get_player(guild_id)
         channel  = interaction.user.voice.channel
 
-        vc = interaction.guild.voice_client
-        if not vc:
-            vc = await channel.connect(self_deaf=True)
-        elif vc.channel != channel:
-            await vc.move_to(channel)
-
         gp.text_channel = interaction.channel
 
-        is_url = query.startswith('http://') or query.startswith('https://')
-
-        if is_url and await _is_spotify_url(query):
-            if not _spotify_enabled_for_guild(guild_id):
-                return await interaction.followup.send(
-                    "Spotify links aren't enabled for this server. "
-                    "An admin can turn them on from the dashboard.", ephemeral=True)
-            return await self._play_from_spotify(interaction, vc, gp, guild_id, query)
-
-        if is_url and await _is_deezer_url(query):
-            return await self._play_from_deezer(interaction, vc, gp, guild_id, query)
-
-        if is_url:
-            flat = await _extract_playlist_flat(query)
-        else:
-            # run the normal search and the "full album" fallback search at the
-            # same time instead of one after another - saves a full round trip
-            # on every plain text /play
-            flat, album_flat = await asyncio.gather(
-                _extract_playlist_flat(query),
-                _extract_playlist_flat(f"ytsearch1:{query} full album"),
-            )
-            if len(flat) <= 1 and len(album_flat) > 1:
-                flat = album_flat
-
-        is_playlist = len(flat) > 1
-
-        if is_playlist:
-            first_data = await _extract_single(
-                flat[0].get('url') or flat[0].get('webpage_url', ''))
-            if not first_data:
-                return await interaction.followup.send("Couldn't load first track.", ephemeral=True)
-            first_song = Song(first_data, interaction.user)
-            for entry in flat[1:]:
-                stub             = Song.__new__(Song)
-                stub.title       = entry.get('title', 'Unknown')
-                stub.url         = entry.get('url') or entry.get('webpage_url', '')
-                stub.webpage_url = stub.url
-                stub.thumbnail   = entry.get('thumbnail', '')
-                stub.duration    = entry.get('duration') or 0
-                stub.requester   = interaction.user
-                gp.queue.append(stub)
-            asyncio.create_task(self._resolve_queue_background(gp, flat[1:], interaction.user))
-            if vc.is_playing() or vc.is_paused():
-                gp.queue.insert(0, first_song)
-                await interaction.followup.send(f"Added playlist — **{len(flat)} tracks** to queue.")
-            else:
-                await interaction.followup.send(f"Loaded playlist — **{len(flat)} tracks**.")
-                await self._play_song(vc, first_song, guild_id)
-            return
+        # Search while the voice connection is being set up instead of after it
+        lookup = self._spawn(self._lookup(query, interaction.user, guild_id))
+        try:
+            async with gp.connect_lock:   # two people may use /play at the same time
+                vc = interaction.guild.voice_client
+                if not vc:
+                    vc = await channel.connect(self_deaf=True)
+                elif vc.channel != channel:
+                    await vc.move_to(channel)
+        except Exception:
+            lookup.cancel()
+            raise
 
         try:
-            song = await Song.resolve(query, interaction.user)
+            songs, collection = await lookup
+            total = len(songs)
+            if not self._busy(vc, gp):
+                # Nothing is playing, so the first song has to load now. Skip over
+                # a few unavailable ones rather than giving up on the playlist.
+                for attempt in range(3):
+                    try:
+                        await songs[0].ensure()
+                        break
+                    except Exception:
+                        if attempt == 2 or len(songs) == 1:
+                            raise
+                        songs.pop(0)
         except Exception as e:
             return await interaction.followup.send(f"Error: {e}", ephemeral=True)
 
-        if vc.is_playing() or vc.is_paused() or gp.queue:
-            if priority:
-                gp.queue.insert(0, song)
-                await interaction.followup.send(f"⏫ **{song.title}** added to the front of the queue.")
-            else:
-                gp.queue.append(song)
-                await interaction.followup.send(f"Added **{song.title}** to queue (position {len(gp.queue)}).")
+        if not vc.is_connected():
+            return await interaction.followup.send("Stopped before the song had loaded.", ephemeral=True)
+
+        # No awaits from here until playback starts, so that two /play calls at
+        # once can't both decide that nothing is playing.
+        if priority:
+            gp.queue[:0] = songs
         else:
-            await interaction.followup.send(f"Playing **{song.title}**")
-            await self._play_song(vc, song, guild_id)
+            gp.queue.extend(songs)
+
+        if self._busy(vc, gp):
+            self.prefetch(gp)
+            if collection:
+                msg = f"Added {collection} — **{total} tracks** to queue."
+            elif priority:
+                msg = f"⏫ **{songs[0].title}** added to the front of the queue."
+            else:
+                msg = f"Added **{songs[0].title}** to queue (position {len(gp.queue)})."
+            return await interaction.followup.send(msg)
+
+        msg = f"Loaded {collection} — **{total} tracks**." if collection else f"Playing **{songs[0].title}**"
+        await asyncio.gather(
+            self._play_song(vc, gp.queue.pop(0), guild_id),
+            interaction.followup.send(msg),
+        )
 
     @app_commands.command(name="shuffle", description="Shuffle the current queue.")
     async def shuffle(self, interaction: discord.Interaction):
@@ -965,6 +874,7 @@ class Music(commands.Cog):
         if not gp.queue:
             return await interaction.response.send_message("Queue is empty.", ephemeral=True)
         random.shuffle(gp.queue)
+        self.prefetch(gp)
         await interaction.response.send_message(
             f"🔀 Shuffled **{len(gp.queue)}** song(s).", ephemeral=True
         )
@@ -985,10 +895,7 @@ class Music(commands.Cog):
                 return await interaction.response.send_message(
                     "Woah, slow down there, I can't DJ faster than that.", ephemeral=True)
         gp._last_skip = time.time()
-        if gp._fade_task and not gp._fade_task.done():
-            gp._fade_task.cancel()
-            gp._fade_task = None
-        gp.fading = False
+        gp.cancel_fade()
         vc.stop()
         await interaction.response.send_message("Skipped.", ephemeral=True)
 
@@ -1064,6 +971,7 @@ class Music(commands.Cog):
         if position < 1 or position > len(gp.queue):
             return await interaction.response.send_message("Invalid position.", ephemeral=True)
         removed = gp.queue.pop(position - 1)
+        self.prefetch(gp)
         await interaction.response.send_message(f"Removed **{removed.title}**.", ephemeral=True)
 
     @app_commands.command(name="clearqueue", description="Clear the entire queue.")
@@ -1079,7 +987,8 @@ class Music(commands.Cog):
         return {gid: p.queue for gid, p in self._players.items()}
 
     def get_current(self, guild_id: int) -> Song | None:
-        return self._players.get(guild_id, GuildPlayer(guild_id)).current
+        player = self._players.get(guild_id)
+        return player.current if player else None
 
 
 async def setup(client):

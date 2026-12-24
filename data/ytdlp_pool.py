@@ -10,11 +10,16 @@ processes don't share a GIL.
 
 Each worker process builds its own YoutubeDL instance once, in the pool
 initializer, and reuses it for every task that lands on that worker.
+
+Workers only send back the fields the bot uses. A full info dict carries every
+format of a video, which is slow to pickle and unpickle on the event loop.
 """
 
 import asyncio
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 import yt_dlp
 from data.variables import Timestamp
@@ -63,69 +68,109 @@ def _worker_init():
     _ytdl_flat = yt_dlp.YoutubeDL(YTDL_FLAT_OPTIONS)
     _ytdl_generic = yt_dlp.YoutubeDL(GENERIC_OPTIONS)
 
+
+def _worker_ping():
+    pass
+
+
+_TRACK_FIELDS = ('id', 'title', 'url', 'webpage_url', 'thumbnail', 'thumbnails', 'duration', 'http_headers')
+
+
+def _slim(info: dict) -> dict:
+    return {k: info[k] for k in _TRACK_FIELDS if info.get(k) is not None}
+
+
 def _worker_extract_single(query: str):
     try:
         info = _ytdl.extract_info(query, download=False)
         if info is None:
             return None
         if 'entries' in info:
-            entries = [e for e in info['entries'] if e]
-            return entries[0] if entries else None
-        return info
+            info = next((e for e in info['entries'] if e), None)
+        return _slim(info) if info else None
     except Exception as e:
         print(f"{Timestamp()} [yt-dlp] extract error: {e}")
         return None
 
 
-def _worker_extract_playlist_flat(url: str):
+def _worker_extract_flat(url: str, limit: int | None):
+    """Returns (is_playlist, tracks). Playlist entries are metadata only; a link
+    to a single video comes back fully extracted and ready to play."""
     try:
+        _ytdl_flat.params['playlistend'] = limit
         info = _ytdl_flat.extract_info(url, download=False)
         if info is None:
-            return []
-        entries = info.get('entries', [info])
-        return [e for e in entries if e]
+            return False, []
+        if 'entries' in info:
+            return True, [_slim(e) for e in info['entries'] if e]
+        return False, [_slim(info)]
     except Exception as e:
         print(f"{Timestamp()} [yt-dlp] playlist extract error: {e}")
-        return []
+        return False, []
 
 
 def _worker_extract_generic(query: str):
     try:
         info = _ytdl_generic.extract_info(query, download=False)
-        if info is None:
-            return None
-        if 'entries' in info:
-            entries = [e for e in info['entries'] if e]
-            return entries[0] if entries else None
-        return info
+        # Keep all entries: an Instagram carousel has one per photo/video.
+        return _ytdl_generic.sanitize_info(info) if info else None
     except Exception as e:
         print(f"{Timestamp()} [yt-dlp] generic extract error: {e}")
         return None
 
+
 _pool: ProcessPoolExecutor | None = None
+
+
+def _mp_context():
+    # Never plain fork: the bot already runs voice and network threads, and
+    # forking a threaded process can deadlock the child. forkserver also lets
+    # workers share an already imported yt_dlp, so they start quickly.
+    if 'forkserver' in multiprocessing.get_all_start_methods():
+        ctx = multiprocessing.get_context('forkserver')
+        ctx.set_forkserver_preload([__name__])
+        return ctx
+    return multiprocessing.get_context('spawn')
 
 
 def get_pool() -> ProcessPoolExecutor:
     global _pool
     if _pool is None:
         workers = int(os.getenv("YTDLP_WORKERS", "3"))
-        _pool = ProcessPoolExecutor(max_workers=workers, initializer=_worker_init)
+        _pool = ProcessPoolExecutor(max_workers=workers, mp_context=_mp_context(), initializer=_worker_init)
         print(f"{Timestamp()} [yt-dlp] Process pool started ({workers} workers)")
     return _pool
 
 
-# Drop-in async replacements for the old to_thread calls.
-
-async def extract_single(query: str):
+async def _run(func, *args):
+    global _pool
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(get_pool(), _worker_extract_single, query)
+    for attempt in range(2):
+        pool = get_pool()
+        try:
+            return await loop.run_in_executor(pool, func, *args)
+        except BrokenProcessPool:
+            # A worker was killed (usually out of memory). A broken pool never
+            # recovers, so replace it, unless another call already did.
+            if _pool is pool:
+                _pool = None
+                pool.shutdown(wait=False)
+            if attempt:
+                raise
 
 
-async def extract_playlist_flat(url: str):
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(get_pool(), _worker_extract_playlist_flat, url)
+async def warm_up():
+    """Start the workers now, so the first /play doesn't wait for them."""
+    await _run(_worker_ping)
 
 
-async def extract_generic(query: str):
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(get_pool(), _worker_extract_generic, query)
+async def extract_single(query: str) -> dict | None:
+    return await _run(_worker_extract_single, query)
+
+
+async def extract_flat(url: str, limit: int | None = None) -> tuple[bool, list[dict]]:
+    return await _run(_worker_extract_flat, url, limit)
+
+
+async def extract_generic(query: str) -> dict | None:
+    return await _run(_worker_extract_generic, query)

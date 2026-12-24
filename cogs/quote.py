@@ -12,7 +12,6 @@ import shutil
 import textwrap
 import platform
 import tempfile
-import time
 from data.variables import Timestamp
 
 QUOTE_PATTERN = re.compile(r'[""\'\'"](.+?)[""\'\'\"]\s*(?:-*\s*)?(<@!?\d+>)?', re.DOTALL)
@@ -174,8 +173,31 @@ async def _build_quote_video(avatar_bytes: bytes, quote_text: str, display_name:
 class Quote(commands.Cog):
     def __init__(self, client: commands.Bot):
         self.client = client
-        self._quote_cache = {}
-        self._cache_ttl = 600
+        # channel id → (newest message id read, {message id: quotes in it}).
+        # The channel is read in full once; after that only new messages are.
+        self._quote_cache: dict[int, tuple[int | None, dict[int, list]]] = {}
+
+    @staticmethod
+    def _parse(msg: discord.Message) -> list:
+        user = msg.mentions[0] if msg.mentions else msg.author
+        return [(text.strip(), user, msg)
+                for text, _ in QUOTE_PATTERN.findall(msg.content) if text.strip()]
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if payload.channel_id in self._quote_cache:
+            self._quote_cache[payload.channel_id][1].pop(payload.message_id, None)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        if payload.channel_id in self._quote_cache:
+            for message_id in payload.message_ids:
+                self._quote_cache[payload.channel_id][1].pop(message_id, None)
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        if payload.channel_id in self._quote_cache:
+            self._quote_cache[payload.channel_id][1][payload.message_id] = self._parse(payload.message)
 
     async def _get_quotes(self, guild: discord.Guild):
         quotes_channel = discord.utils.find(
@@ -185,24 +207,15 @@ class Quote(commands.Cog):
         if not quotes_channel:
             return None, "Couldn't find a `#quotes` channel."
 
-        now    = time.time()
-        cached = self._quote_cache.get(quotes_channel.id)
-
-        if cached and now - cached[0] < self._cache_ttl:
-            quotes = cached[1]
-        else:
-            messages = [m async for m in quotes_channel.history(limit=None)]
-            quotes   = []
-
-            for msg in messages:
-                for text, mention in QUOTE_PATTERN.findall(msg.content):
-                    text = text.strip()
-                    if not text:
-                        continue
-                    user = msg.mentions[0] if msg.mentions else msg.author
-                    quotes.append((text, user, msg))
-
-            self._quote_cache[quotes_channel.id] = (now, quotes)
+        newest, by_message = self._quote_cache.get(quotes_channel.id, (None, {}))
+        after = discord.Object(newest) if newest else None
+        async for msg in quotes_channel.history(limit=None, after=after):
+            newest = max(newest or 0, msg.id)
+            parsed = self._parse(msg)
+            if parsed:
+                by_message[msg.id] = parsed
+        self._quote_cache[quotes_channel.id] = (newest, by_message)
+        quotes = [q for found in by_message.values() for q in found]
 
         if not quotes:
             return None, "No valid quotes found in the quotes channel."

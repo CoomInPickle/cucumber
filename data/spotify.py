@@ -54,12 +54,17 @@ async def _resolve_short_link(url: str) -> str:
             return str(resp.url)
 
 
-async def is_spotify_url(url: str) -> bool:
+async def expand_url(url: str) -> str:
+    """Follow a spotify.link short link; any other URL comes back unchanged."""
     if _SHORT_RE.search(url):
         try:
-            url = await _resolve_short_link(url)
-        except Exception:
-            return False
+            return await _resolve_short_link(url)
+        except Exception as e:
+            print(f"{Timestamp()} [Spotify] Couldn't follow short link: {e}")
+    return url
+
+
+def is_spotify_url(url: str) -> bool:
     return bool(
         _TRACK_RE.search(url) or _PLAYLIST_RE.search(url)
         or _ALBUM_RE.search(url) or _ARTIST_RE.search(url)
@@ -191,18 +196,17 @@ async def _artist_tracks(artist_id: str) -> list[str]:
 
     seen_ids = set()
     queries = []
-    for page in range(3):
-        data = await _api_get("/search", {
+    pages = await asyncio.gather(*(
+        _api_get("/search", {
             "q": f'artist:"{name}"',
             "type": "track",
             "market": "US",
             "limit": 10,
             "offset": page * 10,
-        })
-        items = (data or {}).get("tracks", {}).get("items", [])
-        if not items:
-            break
-        for track in items:
+        }) for page in range(3)
+    ))
+    for data in pages:
+        for track in (data or {}).get("tracks", {}).get("items", []):
             tid = track.get("id")
             if not tid or tid in seen_ids:
                 continue
@@ -216,17 +220,11 @@ async def _artist_tracks(artist_id: str) -> list[str]:
 
 async def resolve(url: str) -> list[str]:
     """
-    Given a Spotify track/playlist/album URL, return a list of search query
+    Given a full Spotify track/playlist/album/artist URL (see expand_url), return a list of search query
     strings ("Artist - Track") ready to be handed to Song.resolve() for a
     YouTube search. A single-item list means it was a track link.
     Returns an empty list if credentials aren't set or nothing was found.
     """
-    if _SHORT_RE.search(url):
-        try:
-            url = await _resolve_short_link(url)
-        except Exception:
-            return []
-
     track_match    = _TRACK_RE.search(url)
     playlist_match = _PLAYLIST_RE.search(url)
     album_match    = _ALBUM_RE.search(url)

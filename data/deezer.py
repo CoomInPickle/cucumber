@@ -36,12 +36,17 @@ async def _resolve_short_link(url: str) -> str:
             return str(resp.url)
 
 
-async def is_deezer_url(url: str) -> bool:
+async def expand_url(url: str) -> str:
+    """Follow a link.deezer.com short link; any other URL comes back unchanged."""
     if _SHORT_RE.search(url):
         try:
-            url = await _resolve_short_link(url)
-        except Exception:
-            return False
+            return await _resolve_short_link(url)
+        except Exception as e:
+            print(f"{Timestamp()} [Deezer] Couldn't follow short link: {e}")
+    return url
+
+
+def is_deezer_url(url: str) -> bool:
     return bool(_TRACK_RE.search(url) or _ALBUM_RE.search(url) or _PLAYLIST_RE.search(url))
 
 
@@ -97,17 +102,11 @@ def _track_query(track: dict | None) -> str | None:
 
 async def resolve(url: str) -> list[str]:
     """
-    Given a Deezer track/album/playlist URL, return a list of search query
+    Given a full Deezer track/album/playlist URL (see expand_url), return a list of search query
     strings ("Artist - Track") ready to be handed to Song.resolve() for a
     YouTube search. A single-item list means it was a track link.
     Returns an empty list if nothing was found.
     """
-    if _SHORT_RE.search(url):
-        try:
-            url = await _resolve_short_link(url)
-        except Exception:
-            return []
-
     track_match    = _TRACK_RE.search(url)
     album_match    = _ALBUM_RE.search(url)
     playlist_match = _PLAYLIST_RE.search(url)

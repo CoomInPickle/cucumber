@@ -26,22 +26,26 @@ services:
       - INSTAGRAM_PASSWORD=${INSTAGRAM_PASSWORD}
       - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID}
       - SPOTIFY_CLIENT_SECRET=${SPOTIFY_CLIENT_SECRET}
+      - DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
       # See "Environment Variables" below for everything else you can set —
-      # DASHBOARD_TOKEN, YTDLP_WORKERS, per-cog toggles, etc.
+      # YTDLP_WORKERS, per-cog toggles, etc.
+    ports:
+      - "127.0.0.1:8080:8080"   # dashboard, see "Dashboard" below
     volumes:
       - ./config:/app/config
       - ./data/guilds:/app/data/guilds
     restart: unless-stopped
 
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:1.3.1
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     container_name: bgutil-provider
+    init: true
     restart: unless-stopped
 ```
 
 On first start, the bot automatically copies the default config files (including `eq_presets.json`) into your mounted `./config` folder if they're not already there. So just run it and you're good.
 
-`bgutil-provider` is required — it's what yt-dlp uses to fetch YouTube PO tokens. Without it, extraction gets unreliable or fails outright for a lot of content.
+`bgutil-provider` is required — it's what yt-dlp uses to fetch YouTube PO tokens. Without it, extraction gets unreliable or fails outright for a lot of content. Its version should match `bgutil-ytdlp-pot-provider` in `requirements.txt`, so update your compose file when that changes.
 
 The `./data/guilds` mount holds all per-server settings: autorole, saved embeds, autoresponder rules, Spotify link toggle, command permissions, and per-server music defaults. **Without this mount, all of that resets every time the container is recreated** (e.g. pulling a new image) — it's not optional if you want settings to survive updates.
 
@@ -79,7 +83,7 @@ If you don't want to use cookies at all, just don't add the file — the bot wil
 | Variable | Default | Description |
 |---|---|---|
 | `DASHBOARD_PORT` | `8080` | Port the web dashboard listens on inside the container. |
-| `DASHBOARD_TOKEN` | — | If set, every dashboard API request must include this value in an `X-Dashboard-Token` header. Leave unset for local/trusted networks; set it if you're exposing the dashboard port beyond your own machine. |
+| `DASHBOARD_TOKEN` | — | If set, every dashboard API request must include this value in an `X-Dashboard-Token` header. The dashboard page asks for it and remembers it in your browser. Leave unset for local/trusted networks; set it if you're exposing the dashboard port beyond your own machine. |
 
 ### Optional — performance
 
@@ -110,7 +114,7 @@ Cogs can be disabled by adding `<NAME>_COG=false` to your environment variables.
 
 ## Dashboard
 
-The bot ships with a web dashboard (aiohttp, served from inside the bot process) at `http://<host>:8080` by default. It gives you a UI for everything that would otherwise need editing config files or restarting the bot:
+The bot ships with a web dashboard (aiohttp, served from inside the bot process) at `http://localhost:8080` on the machine running Docker. To reach it from other machines, set `DASHBOARD_TOKEN` and change the port mapping to `"8080:8080"`. It gives you a UI for everything that would otherwise need editing config files or restarting the bot:
 
 - **Status** — servers, latency, what's currently playing.
 - **Auto Role** — roles automatically assigned to new members.
@@ -137,7 +141,7 @@ A few notes on how it behaves:
 
 ## Music
 
-`/play` plays a song, playlist, or album. You can paste a YouTube/playlist URL or just search by name — album searches work too, e.g. `/play Dark Side of the Moon`. Add `priority:true` to insert a single track at the front of the queue instead of the end. The first track starts immediately and the rest load in the background.
+`/play` plays a song, playlist, or album. You can paste a YouTube/playlist URL or just search by name (a search plays one song; paste a link for a whole album). Add `priority:true` to insert at the front of the queue instead of the end. The first track starts immediately, and the next two are always loaded ahead of time.
 
 `/skip` — skip current song  
 `/back` — go back to previous song  

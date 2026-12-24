@@ -4,17 +4,19 @@ from discord.ext import commands
 import asyncio
 import re
 
-from cogs.music import Song, _extract_single, _extract_playlist_flat
+from cogs.music import Song, _extract_flat
 from data.permissions import require
 
 YT_ID_RE    = re.compile(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 PRELOAD_MAX = 2   # keep this many songs ready in gp.radio_preview
+MIX_SIZE    = 25  # songs to take from a mix; more would cost extra page requests
 
 
 class Radio(commands.Cog):
     def __init__(self, client: commands.Bot):
         self.client  = client
         self._seeds: dict[int, str] = {}          # guild_id → current seed video ID
+        self._mixes: dict[int, list[dict]] = {}   # guild_id → songs left from the last mix fetched
         self._preloading: set[int]  = set()       # guard against concurrent preloads
 
     def _music(self):
@@ -30,113 +32,75 @@ class Radio(commands.Cog):
         if vid:
             return vid
         try:
-            data = await _extract_single(f"ytsearch1:{song.title}")
-            if data:
-                return self._yt_id(data.get("webpage_url", ""))
+            _, found = await _extract_flat(f"ytsearch1:{song.title}")
+            if found:
+                return self._yt_id(found[0].get("url", ""))
         except Exception:
             pass
         return None
 
-    async def _pick_from_radio(self, seed_id: str, seen: set[str]) -> tuple[dict | None, str | None]:
+    async def _pick_next(self, guild_id: int, current_song: Song) -> Song | None:
         """
-        Fetch the YouTube Radio mix for seed_id, pick an unseen entry,
-        return (chosen_entry_dict, new_seed_id).
+        Take the next unheard song from the YouTube mix of the current seed. One
+        mix is used up before the next is fetched, seeded by the last song taken.
+        Songs that can't be played are skipped.
         """
-        radio_url = f"https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}"
-        try:
-            flat = await _extract_playlist_flat(radio_url)
-        except Exception:
-            return None, None
+        gp   = self._music().get_player(guild_id)
+        seen = {self._yt_id(s.webpage_url) for s in (*gp.history, *gp.radio_preview, current_song)}
+        failures = 0
 
-        if not flat:
-            return None, None
+        for _ in range(2):   # what's left of the old mix, then one fresh one
+            mix = self._mixes.get(guild_id, [])
+            while mix and failures < 3:
+                entry = mix.pop(0)
+                vid   = self._yt_id(entry.get("url") or entry.get("webpage_url", ""))
+                if not vid or vid in seen:
+                    continue
+                song = Song.placeholder(current_song.requester, entry=entry)
+                try:
+                    await song.ensure()
+                except Exception as e:
+                    print(f"[Radio] Skipping '{song.title}': {e}")
+                    failures += 1
+                    continue
+                self._seeds[guild_id] = vid
+                return song
 
-        chosen = None
-        for entry in flat:
-            url = entry.get("url") or entry.get("webpage_url", "")
-            if url and url not in seen:
-                chosen = entry
-                break
-        if not chosen:
-            chosen = flat[-1]
-
-        new_seed = self._yt_id(chosen.get("url") or chosen.get("webpage_url", ""))
-        return chosen, new_seed
+            seed_id = self._seeds.get(guild_id) or await self._resolve_seed_id(current_song)
+            if not seed_id or failures >= 3:
+                return None
+            self._seeds[guild_id] = seed_id
+            _, self._mixes[guild_id] = await _extract_flat(
+                f"https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}", MIX_SIZE)
+        return None
 
     async def fetch_next(self, guild_id: int, current_song: Song) -> Song | None:
         """Fallback: fetch one song on the spot (used when preload isn't ready yet)."""
-        seed_id = self._seeds.get(guild_id) or await self._resolve_seed_id(current_song)
-        if not seed_id:
-            return None
-        self._seeds[guild_id] = seed_id
-
-        music_cog = self._music()
-        gp        = music_cog.get_player(guild_id) if music_cog else None
-        seen      = set()
-        if gp:
-            seen = {s.webpage_url for s in gp.history if s.webpage_url}
-            if current_song.webpage_url:
-                seen.add(current_song.webpage_url)
-
-        chosen, new_seed = await self._pick_from_radio(seed_id, seen)
-        if not chosen:
-            return None
-        if new_seed:
-            self._seeds[guild_id] = new_seed
-
         try:
-            data = await _extract_single(chosen.get("url") or chosen.get("webpage_url", ""))
-            if data:
-                return Song(data, current_song.requester)
+            return await self._pick_next(guild_id, current_song)
         except Exception as e:
             print(f"[Radio] fetch_next error: {e}")
-        return None
+            return None
 
     async def preload(self, guild_id: int, current_song: Song):
         """
         Background task: keep gp.radio_preview stocked with PRELOAD_MAX songs.
         Called from Music._play_song every time a new song starts.
         """
-        if guild_id in self._preloading:
+        music_cog = self._music()
+        if not music_cog or guild_id in self._preloading:
             return
         self._preloading.add(guild_id)
-
-        music_cog = self._music()
-        if not music_cog:
-            self._preloading.discard(guild_id)
-            return
-
         try:
             gp = music_cog.get_player(guild_id)
             while gp.radio and len(gp.radio_preview) < PRELOAD_MAX:
-                seed_id = self._seeds.get(guild_id) or await self._resolve_seed_id(current_song)
-                if not seed_id:
+                song = await self._pick_next(guild_id, current_song)
+                if not song or not gp.radio:
                     break
-                self._seeds[guild_id] = seed_id
-
-                seen = {s.webpage_url for s in gp.history if s.webpage_url}
-                seen |= {s.webpage_url for s in gp.radio_preview if s.webpage_url}
-                if current_song.webpage_url:
-                    seen.add(current_song.webpage_url)
-
-                chosen, new_seed = await self._pick_from_radio(seed_id, seen)
-                if not chosen:
-                    break
-                if new_seed:
-                    self._seeds[guild_id] = new_seed
-
-                entry_url = chosen.get("url") or chosen.get("webpage_url", "")
-                try:
-                    data = await _extract_single(entry_url)
-                    if data:
-                        song = Song(data, current_song.requester)
-                        gp.radio_preview.append(song)
-                        print(f"[Radio] Preloaded: {song.title}")
-                except Exception as e:
-                    print(f"[Radio] preload error: {e}")
-                    break
-
-                await asyncio.sleep(0.2)   # brief pause between preloads
+                gp.radio_preview.append(song)
+                print(f"[Radio] Preloaded: {song.title}")
+        except Exception as e:
+            print(f"[Radio] preload error: {e}")
         finally:
             self._preloading.discard(guild_id)
 
@@ -160,6 +124,7 @@ class Radio(commands.Cog):
             gp.radio = False
             gp.radio_preview.clear()
             self._seeds.pop(guild_id, None)
+            self._mixes.pop(guild_id, None)
             vc = interaction.guild.voice_client
             if gp.current and gp.embed_msg:
                 try:
@@ -201,6 +166,7 @@ class Radio(commands.Cog):
                 "Couldn't find a YouTube ID for that song.", ephemeral=True)
 
         self._seeds[guild_id] = seed_id
+        self._mixes.pop(guild_id, None)
         gp.radio = True
         gp.radio_preview.clear()
 

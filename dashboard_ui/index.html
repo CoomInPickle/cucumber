@@ -100,13 +100,13 @@ header { background: var(--surface); border-bottom: 1px solid var(--border); pad
 .field { margin-bottom: 15px; }
 .field:last-child { margin-bottom: 0; }
 label { display: block; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--sub); margin-bottom: 5px; }
-input[type="text"], input[type="url"], select.fs, textarea.fs {
+input[type="text"], input[type="password"], input[type="url"], select.fs, textarea.fs {
   width: 100%; background: var(--surface); border: 1px solid var(--border);
   border-radius: 4px; color: var(--text); font-family: var(--font); font-size: 12px;
   padding: 7px 10px; outline: none;
 }
 textarea.fs { resize: vertical; min-height: 72px; }
-input[type="text"]:focus, input[type="url"]:focus, select.fs:focus, textarea.fs:focus { border-color: var(--accent); }
+input[type="text"]:focus, input[type="password"]:focus, input[type="url"]:focus, select.fs:focus, textarea.fs:focus { border-color: var(--accent); }
 
 .row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .row:last-child { border-bottom: none; }
@@ -652,10 +652,22 @@ tr:last-child td { border-bottom: none; }
   </div>
 </div>
 
+<div class="modal-overlay" id="login-modal">
+  <form class="modal" id="login-form">
+    <h3>Dashboard password</h3>
+    <p id="login-msg">Enter the DASHBOARD_TOKEN this bot was started with.</p>
+    <input type="password" id="login-token" style="margin-bottom:16px" autocomplete="current-password" aria-label="Dashboard password">
+    <div class="modal-actions">
+      <button class="btn btn-primary" type="submit">Log in</button>
+    </div>
+  </form>
+</div>
+
 <div id="toast"></div>
 
 <script>
 const API = window.location.origin;
+const TOKEN_KEY = 'cucumber-dashboard-token';
 let currentGuild = null;
 let allRoles = [];
 let allChannels = [];
@@ -704,12 +716,27 @@ function nav(name) {
 }
 
 // ── api helpers ───────────────────────────────────────────────────────────
+async function apiRequest(path, options = {}) {
+  const token = localStorage.getItem(TOKEN_KEY);
+  const headers = { ...options.headers };
+  if (token) headers['X-Dashboard-Token'] = encodeURIComponent(token);
+  const r = await fetch(API + path, { ...options, headers });
+  if (r.status === 401) showLogin(!!token);
+  return r;
+}
+function showLogin(wasWrong) {
+  const modal = document.getElementById('login-modal');
+  if (modal.classList.contains('show')) return;
+  if (wasWrong) document.getElementById('login-msg').textContent = 'That password was not accepted. Try again.';
+  modal.classList.add('show');
+  document.getElementById('login-token').focus();
+}
 async function apiFetch(path) {
-  try { const r = await fetch(API + path); if (!r.ok) throw new Error(r.status); return await r.json(); }
+  try { const r = await apiRequest(path); if (!r.ok) throw new Error(r.status); return await r.json(); }
   catch(e) { console.error(path, e); return null; }
 }
 async function apiPost(path, body) {
-  try { const r = await fetch(API + path, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }); return r.ok; }
+  try { const r = await apiRequest(path, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }); return r.ok; }
   catch(e) { return false; }
 }
 
@@ -1298,6 +1325,12 @@ async function init() {
 }
 
 document.getElementById('restart-modal').addEventListener('click', function(e) { if (e.target === this) closeModal(); });
+
+document.getElementById('login-form').addEventListener('submit', function(e) {
+  e.preventDefault();
+  localStorage.setItem(TOKEN_KEY, document.getElementById('login-token').value);
+  location.reload();
+});
 
 renderPermCategories();
 init();
