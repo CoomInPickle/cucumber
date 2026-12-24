@@ -69,7 +69,6 @@ async def load():
 async def main():
     async with client:
         await load()
-        await asyncio.sleep(1)
         await client.start(BOT_TOKEN)
 
 if __name__ == "__main__":

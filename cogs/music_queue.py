@@ -38,14 +38,14 @@ class QueueView(discord.ui.View):
             lines.append("_Queue is empty._")
         else:
             for i, song in enumerate(page_songs, start=start + 1):
-                dur = f"`{song.duration_str()}`" if hasattr(song, 'duration_str') else ""
+                dur = f"`{song.duration_str()}`" if song.duration else ""
                 lines.append(f"`{i}.` {song.title} {dur}")
 
         if self.radio_preview:
             lines.append("")
             lines.append("**Up Next from Radio:**")
             for i, song in enumerate(self.radio_preview, start=1):
-                dur = f"`{song.duration_str()}`" if hasattr(song, 'duration_str') else ""
+                dur = f"`{song.duration_str()}`" if song.duration else ""
                 lines.append(f"`~{i}.` {song.title} {dur}")
 
         embed = discord.Embed(

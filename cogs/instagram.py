@@ -20,27 +20,6 @@ IG_USERNAME  = os.getenv("INSTAGRAM_USERNAME")
 IG_PASSWORD  = os.getenv("INSTAGRAM_PASSWORD")
 SESSION_FILE = f"config/ig_session_{IG_USERNAME}" if IG_USERNAME else None
 
-YTDL_OPTIONS = {
-    'format': 'bestaudio[abr<=96]/bestaudio/best',
-    'outtmpl': '%(extractor)s-%(id)s-%(title)s.%(ext)s',
-    'restrictfilenames': True,
-    'noplaylist': False,
-    'ignoreerrors': True,
-    'logtostderr': False,
-    'quiet': True,
-    'no_warnings': True,
-    'default_search': 'ytsearch',
-    'source_address': '0.0.0.0',
-    'cookiefile': 'config/cookies.txt',
-    'skip_download': True,
-    'socket_timeout': 10,
-    'retries': 3,
-    'concurrent_fragment_downloads': 4,
-    'extractor_args': {
-        'youtubepot-bgutilhttp': {'base_url': ['http://bgutil-provider:4416']},
-    },
-}
-
 DOWNLOAD_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -100,7 +79,8 @@ class Instagram(commands.Cog):
         if not IG_USERNAME or not IG_PASSWORD:
             print(f"{Timestamp()} [Instagram] No IG credentials set — instaloader disabled.")
             return
-        await asyncio.to_thread(self._login)
+        # In the background: logging in is slow and only the fallback needs it
+        self._login_task = asyncio.create_task(asyncio.to_thread(self._login))
 
     def _login(self):
         import instaloader
@@ -260,19 +240,12 @@ class Instagram(commands.Cog):
     async def _download_url(self, url: str) -> BytesIO | None:
         async with aiohttp.ClientSession(headers=DOWNLOAD_HEADERS) as session:
             try:
-                async with session.head(url, allow_redirects=True,
-                                        timeout=aiohttp.ClientTimeout(total=10)) as head:
-                    size = int(head.headers.get("Content-Length", 0))
-                    if size > MAX_BYTES:
-                        print(f"{Timestamp()} [Instagram] file too large: {size // (1024*1024)} MB")
-                        return None
-            except Exception:
-                pass
-
-            try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
                     if resp.status != 200:
                         print(f"{Timestamp()} [Instagram] HTTP {resp.status} for {url[:80]}")
+                        return None
+                    if (resp.content_length or 0) > MAX_BYTES:
+                        print(f"{Timestamp()} [Instagram] file too large: {resp.content_length // (1024*1024)} MB")
                         return None
                     buf = BytesIO()
                     async for chunk in resp.content.iter_chunked(CHUNK_SIZE):

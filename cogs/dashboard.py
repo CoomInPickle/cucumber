@@ -1,11 +1,13 @@
 import discord
 from discord.ext import commands
+import hmac
 import json
 import os
 import sys
 import asyncio
 import logging
 from collections import deque
+from urllib.parse import quote
 from aiohttp import web
 from data.variables import Timestamp
 
@@ -15,14 +17,22 @@ DASHBOARD_PORT  = int(os.getenv("DASHBOARD_PORT", 8080))
 DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN")
 LOG_MAX_LINES   = 500
 
+# Matches JavaScript's encodeURIComponent
+_TOKEN_ENCODED = quote(DASHBOARD_TOKEN or "", safe="!'()*-._~")
+
 
 @web.middleware
 async def _auth_middleware(request, handler):
+    # Other websites can make a browser POST here, but not as JSON without our permission
+    if request.method == "POST" and request.content_type != "application/json":
+        return json_resp({"error": "Expected application/json"}, 415)
     if not DASHBOARD_TOKEN:
         return await handler(request)
-    if request.method == "OPTIONS" or request.path == "/":
+    if request.path == "/":
         return await handler(request)
-    if request.headers.get("X-Dashboard-Token") != DASHBOARD_TOKEN:
+    given = request.headers.get("X-Dashboard-Token", "")
+    # The page percent-encodes the token, since headers can't hold every character
+    if not any(hmac.compare_digest(given.encode(), ok.encode()) for ok in (DASHBOARD_TOKEN, _TOKEN_ENCODED)):
         return json_resp({"error": "Unauthorized"}, 401)
     return await handler(request)
 
@@ -113,19 +123,13 @@ def safe_url(url):
 
     return None
 
-def _cors(resp: web.Response) -> web.Response:
-    resp.headers["Access-Control-Allow-Origin"]  = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    return resp
-
 
 def json_resp(data, status=200) -> web.Response:
-    return _cors(web.Response(
+    return web.Response(
         text=json.dumps(data),
         status=status,
         content_type="application/json",
-    ))
+    )
 
 
 class Dashboard(commands.Cog):
@@ -140,7 +144,6 @@ class Dashboard(commands.Cog):
     def _setup_routes(self):
         r = self._app.router
         r.add_get("/",  self._serve_ui)
-        r.add_route("OPTIONS", "/{path_info:.*}", self._options)
 
         # bot-level
         r.add_get ("/api/status",   self._api_status)
@@ -192,10 +195,7 @@ class Dashboard(commands.Cog):
             return web.Response(text="Place index.html in dashboard_ui/", status=404)
         with open(ui_path, encoding="utf-8") as f:
             html = f.read()
-        return _cors(web.Response(text=html, content_type="text/html"))
-
-    async def _options(self, request: web.Request) -> web.Response:
-        return _cors(web.Response(status=204))
+        return web.Response(text=html, content_type="text/html")
 
     async def _api_status(self, request: web.Request) -> web.Response:
         music_cog = self.client.get_cog("Music")
@@ -503,6 +503,8 @@ class Dashboard(commands.Cog):
             return json_resp({"error": str(e)}, 500)
 
     async def start_server(self):
+        if self._runner:
+            return   # on_ready fires again after every reconnect
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, "0.0.0.0", DASHBOARD_PORT)

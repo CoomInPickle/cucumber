@@ -3,8 +3,6 @@ from discord import app_commands
 from discord.ext import commands
 import json
 import os
-import asyncio
-import time
 from typing import Optional
 from data.variables import Timestamp
 from data.permissions import require
@@ -82,34 +80,23 @@ class Equalizer(commands.Cog):
 
         self.eq_settings[guild_id] = ffmpeg_filter
 
-        before_opts = (
-            f"-ss {elapsed} "
-            "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        )
-        af_opts = f"-vn -af {ffmpeg_filter}" if ffmpeg_filter else "-vn"
-
         try:
-            new_source = discord.PCMVolumeTransformer(
-                discord.FFmpegPCMAudio(song.url, before_options=before_opts, options=af_opts),
-                volume=0.5
-            )
+            new_source = music_cog._make_raw_source(song, ffmpeg_filter, seek=elapsed)
         except Exception as e:
             print(f"{Timestamp()} [EQ] FFmpeg error: {e}")
             return
 
-        gp.eq_swapping = True
-        vc.stop()
-        await asyncio.sleep(0.05)
-
-        def after_eq(err):
-            if err:
-                print(f"{Timestamp()} [EQ] Playback error: {err}")
-            gp.eq_swapping = False
-            self.client.loop.create_task(music_cog._advance(vc, guild_id))
-
-        gp.start_time = time.time() - elapsed
-        vc.play(new_source, after=after_eq)
-        print(f"{Timestamp()} [EQ] Applied filter '{display}' at {elapsed}s")
+        # Swap the source in place. Stopping and restarting would leave a gap, and
+        # the end of the old source would look like the end of the song.
+        old_source, was_paused = vc.source, vc.is_paused()
+        if old_source is None or gp.current is not song:
+            new_source.cleanup()   # the song ended while we were replying
+            return
+        vc.source = new_source
+        if was_paused:
+            vc.pause()   # swapping resumes playback
+        old_source.cleanup()
+        print(f"{Timestamp()} [EQ] Applied filter '{display}' at {elapsed:.0f}s")
 
     async def clear_eq(self, guild_id: int):
         self.eq_settings.pop(guild_id, None)
