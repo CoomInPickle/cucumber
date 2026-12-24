@@ -20,8 +20,11 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from importlib.metadata import version
 
+import aiohttp
 import yt_dlp
+from yt_dlp.cookies import YoutubeDLCookieJar
 from data.variables import Timestamp
 
 
@@ -73,16 +76,28 @@ GENERIC_OPTIONS = {
     'format': 'best',
 }
 
+# YouTube's bot check comes and goes, and depends on which of its apps yt-dlp
+# poses as. When the defaults are refused, these often still get an answer.
+RETRY_OPTIONS = {
+    **YTDL_OPTIONS,
+    'extractor_args': {
+        **YTDL_OPTIONS['extractor_args'],
+        'youtube': {'player_client': ['visionos', 'web_embedded']},
+    },
+}
+
 # Built once per worker process by _worker_init, then reused for every task
 # that lands on that worker.
 _ytdl = None
+_ytdl_retry = None
 _ytdl_flat = None
 _ytdl_generic = None
 
 
 def _worker_init():
-    global _ytdl, _ytdl_flat, _ytdl_generic
+    global _ytdl, _ytdl_retry, _ytdl_flat, _ytdl_generic
     _ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
+    _ytdl_retry = yt_dlp.YoutubeDL(RETRY_OPTIONS)
     _ytdl_flat = yt_dlp.YoutubeDL(YTDL_FLAT_OPTIONS)
     _ytdl_generic = yt_dlp.YoutubeDL(GENERIC_OPTIONS)
 
@@ -103,6 +118,9 @@ def _reason() -> str:
     if "not a bot" in _errors.last:
         return ("YouTube is asking this bot to prove it isn't one. "
                 "Try again, or add fresh cookies (see Cookies in the README).")
+    if "confirm your age" in _errors.last:
+        return ("That video is age-restricted. The bot needs cookies from an account "
+                "that is over 18 (see Cookies in the README).")
     return _errors.last.removeprefix('ERROR: ').split(' See  http')[0][:300]
 
 
@@ -111,6 +129,8 @@ def _worker_extract_single(query: str):
     _errors.last = ''
     try:
         info = _ytdl.extract_info(query, download=False)
+        if not info and "not a bot" in _errors.last:
+            info = _ytdl_retry.extract_info(query, download=False)
         if info and 'entries' in info:
             info = next((e for e in info['entries'] if e), None)
         return (_slim(info), '') if info else (None, _reason())
@@ -125,6 +145,8 @@ def _worker_extract_flat(url: str, limit: int | None):
     try:
         _ytdl_flat.params['playlistend'] = limit
         info = _ytdl_flat.extract_info(url, download=False)
+        if not info and "not a bot" in _errors.last:
+            info = _ytdl_retry.extract_info(url, download=False)   # a single video
         if info is None:
             return False, [], _reason()
         if 'entries' in info:
@@ -191,6 +213,43 @@ async def _run(func, *args):
 async def warm_up():
     """Start the workers now, so the first /play doesn't wait for them."""
     await _run(_worker_ping)
+    print(f"{Timestamp()} [yt-dlp] {await asyncio.to_thread(_cookie_status)}")
+    print(f"{Timestamp()} [yt-dlp] {await _provider_status()}")
+
+
+def _cookie_status() -> str:
+    path = YTDL_OPTIONS['cookiefile']
+    if not os.path.exists(path):
+        return f"No {path}, so age-restricted videos won't play and YouTube's bot check is more likely."
+    try:
+        jar = YoutubeDLCookieJar(path)
+        jar.load()   # leaves out expired cookies
+    except Exception as e:
+        return f"Couldn't read {path}: {e}"
+    names = {c.name for c in jar if c.domain.endswith('youtube.com')}
+    # The same test yt-dlp uses to decide whether it's logged in
+    if 'LOGIN_INFO' in names and names & {'SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID'}:
+        return "YouTube login cookies loaded."
+    return f"{path} has no valid YouTube login in it. Export it again while logged in to youtube.com."
+
+
+async def _provider_status() -> str:
+    url = YTDL_OPTIONS['extractor_args']['youtubepot-bgutilhttp']['base_url'][0]
+    wanted = version('bgutil-ytdlp-pot-provider')
+    for attempt in range(5):   # its container may still be starting
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                async with session.get(f"{url}/ping") as resp:
+                    found = (await resp.json()).get('version')
+            break
+        except Exception:
+            if attempt < 4:
+                await asyncio.sleep(3)
+    else:
+        return f"Can't reach the PO token provider at {url}. Is the bgutil-provider container running?"
+    if found != wanted:
+        return f"The bgutil-provider container is version {found}, but it should be {wanted}. Update it in docker-compose.yml."
+    return f"PO token provider {found} is running."
 
 
 def _raise_if_failed(query: str, error: str):
